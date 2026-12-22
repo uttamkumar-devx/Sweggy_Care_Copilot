@@ -90,15 +90,14 @@ Never edit them by hand. All cleaning writes new files to `data/processed/`.
 ├── models/                     # saved models and model_registry.md
 ├── prompts/
 │   └── system_prompt.md
-├── docs/
-│   ├── data_audit.md
-│   ├── eda_findings.md
-│   ├── modelling_report.md
-│   ├── text_report.md
-│   ├── rag_report.md
-│   ├── agent_report.md
-│   └── api_log.md
-└── explained_ppt.pdf           # step-by-step learning guide (not a graded report)
+└── docs/
+    ├── data_audit.md
+    ├── eda_findings.md
+    ├── modelling_report.md
+    ├── text_report.md
+    ├── rag_report.md
+    ├── agent_report.md
+    └── api_log.md
 ```
 
 ## Versions used
