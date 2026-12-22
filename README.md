@@ -59,7 +59,7 @@ python -m src.rag                  # policy chunk store, docs/rag_report.md (Ste
 python -m src.llm                  # grounded prompt checks, docs/rag_report.md (Step 3)
 python -m src.tools                # agent tools checks, docs/agent_report.md (Step 1)
 python -m src.memory               # memory unit checks (buffer, key facts, recall, 150-word guard)
-python -m src.agent                # agent loop + validation checks, docs/agent_report.md (Step 2)
+python -m src.agent                # agent loop, 12-turn session and 8 scenarios, docs/agent_report.md (Steps 2-3)
 uvicorn app:app --host 127.0.0.1 --port 8000   # local API (docs at /docs)
 ```
 

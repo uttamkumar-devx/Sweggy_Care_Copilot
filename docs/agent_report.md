@@ -289,5 +289,101 @@ python -m src.memory
 python -m src.agent
 ```
 
-Step 3 adds the full 12-turn transcript, the eight-scenario table and the
-single-versus-several-agents discussion.
+The next section (Step 3) has the full 12-turn transcript, the eight-scenario
+table and the single-versus-several-agents discussion.
+
+## Part E Step 3 - Scripted session, scenarios and agent design
+
+All Step 3 checks run in `src/agent.py` (`python -m src.agent`). The scripted
+session uses one `Memory` object; the eight scenarios each use a fresh
+`Memory` object.
+
+### Task 5 - Scripted 12-turn session
+
+Rules R0-R7, the agent loop and memory are the same as Step 2. The table is
+the full transcript: user text, answer, tools called, buffer size in words
+(tokens approximated as whitespace-separated words, before the current turn
+is added), whether older turns were dropped from the buffer view, and the
+top-2 recalled turns by cosine similarity.
+
+| Turn | User text | Answer | Tools called | Buffer tokens | Older turns dropped from view | Recalled turns (top 2) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | Hi, I am Aarav from Pune. | Hello. I can help with orders, compensation, refunds and policy questions. What would you like to know? [CARE] | none | 0 | no (0) | none |
+| 2 | My order ORD000266 was very late. | Order ORD000266 had a delay of 104 minutes (promised 30 minutes, actual 134 minutes). Policy P01 gives INR 100 compensation. [P01] | get_order_details, check_delay_compensation, predict_refund_risk | 24 | no (0) | turn 1 (0.1524) |
+| 3 | Will I get any compensation for it? | Order ORD000266 had a delay of 104 minutes (promised 30 minutes, actual 134 minutes). Policy P01 gives INR 100 compensation. [P01] | get_order_details, check_delay_compensation | 51 | no (0) | turn 2 (0.1132); turn 1 (0.0451) |
+| 4 | Also what is the refund timeline for UPI? | Refund Timelines Approved refunds go back to the original payment method. Wallet refunds are instant, UPI refunds take 2 to 3 business days, and card refunds take 5 to 7 business days. Refund timelines start when the refund is approved, not when the order was placed. [P02] | search_policy | 79 | no (0) | turn 2 (0.2707); turn 3 (0.2178) |
+| 5 | Can I use two promo codes next time? | Promo Codes and Discounts Only one promo code can be applied to an order. Expired or minimum-value-not-met codes are rejected at checkout. Discounts are not combinable with wallet cashback offers. [P08] | search_policy | 134 | no (0) | turn 2 (0.2399); turn 3 (0.1533) |
+| 6 | How do I change my registered mobile number? | Account and Mobile Number Changes The registered mobile number can be changed from the account settings after verifying a one-time password sent to the existing number. Accounts locked after repeated failed sign-in attempts are unlocked after identity verification. [P09] | search_policy | 149 | yes (2 turns) | turn 5 (0.2203); turn 2 (0.1347) |
+| 7 | Do Gold members get free delivery? | Gold Membership Benefits Gold members get free delivery on orders above 199 INR and priority handling of care tickets. Membership is granted to customers with 12 or more orders in the last 90 days. [P11] | search_policy | 141 | yes (6 turns) | turn 2 (0.1921); turn 3 (0.1879) |
+| 8 | The app freezes on the cart page. | App Problems For crashes, freezing or blank screens, customers should update the app to the latest version and clear its cache. If the problem continues, care logs a technical ticket and shares the ticket number. [P10] | search_policy | 127 | yes (8 turns) | turn 2 (0.1882); turn 7 (0.1296) |
+| 9 | What is the cancellation fee after the restaurant accepts? | Order Cancellation An order can be cancelled free of charge within 60 seconds of placing it. After the restaurant accepts the order, a cancellation fee equal to 50 percent of the order value applies. Once the order is picked up it cannot be cancelled. [P07] | search_policy | 131 | yes (10 turns) | turn 4 (0.3241); turn 7 (0.3065) |
+| 10 | Is Cash on Delivery allowed for a 2500 rupee order? | Cash on Delivery Rules Cash on Delivery is available only for orders up to 2000 INR. Orders above 2000 INR must be paid online. Customers with repeated refused deliveries may lose the cash option. [P06] | search_policy | 138 | yes (12 turns) | turn 7 (0.4200); turn 9 (0.2303) |
+| 11 | Remind me which order I complained about and what is my name? | Customer name: Aarav. City: Pune. Last order: ORD000266. [MEMORY] | none | 142 | yes (14 turns) | turn 2 (0.4922); turn 3 (0.1880) |
+| 12 | What did I ask earlier about changing my number? | Earlier at turn 6 you asked: How do I change my registered mobile number? (recalled turn 6, similarity 0.5552). [MEMORY] | none | 120 | yes (16 turns) | turn 6 (0.5552); turn 11 (0.3059) |
+
+**Checks from the transcript.**
+
+- All 12 turns are present. The buffer view never exceeds 150 words (max
+  149 at turn 6).
+- Older turns are dropped from the buffer view from turn 6 onward; by turn 11,
+  14 older buffer entries (user and AI
+  messages) are dropped from the view. The vector memory still holds all 12
+  user turns at the end of the session, and the key facts are unchanged.
+- Turn 3 (no order ID): Rule R3 uses the remembered order. Answer:
+  `Order ORD000266 had a delay of 104 minutes (promised 30 minutes, actual 134 minutes). Policy P01 gives INR 100 compensation. [P01]` (delay 104 minutes, INR 100, order ORD000266).
+- Turn 11: Rule R5 answers from key facts after older turns were dropped.
+  Answer: `Customer name: Aarav. City: Pune. Last order: ORD000266. [MEMORY]` (names Aarav and ORD000266).
+- Turn 12: Rule R4 uses vector memory recall of turn 6. Answer:
+  `Earlier at turn 6 you asked: How do I change my registered mobile number? (recalled turn 6, similarity 0.5552). [MEMORY]` (names turn 6 and the similarity score).
+- Turn 4 cites [P02] for the UPI refund timeline.
+
+**Memory component that supplied each key turn.**
+
+| Turn | What the answer needed | Memory component that supplied it |
+| --- | --- | --- |
+| 3 | Order ORD000266 used for the compensation tools | Key facts: `last_order_id` = ORD000266 (learned in turn 2; read with `.get()` in rule R3) |
+| 11 | Customer name Aarav and last order ORD000266 | Key facts: `name`, `city`, `last_order_id` (kept after 14 buffer entries were dropped from the view) |
+| 12 | Earlier question from turn 6 and similarity 0.5552 | Vector memory: `recall(..., k=2)` matched the stored embedding of turn 6 in `vector_memory` |
+| 4-10 | Policy answers with a [Pxx] tag | Not memory: `search_policy` top-3 chunks from Part D retrieval |
+
+### Task 6 - Eight single-message scenarios
+
+Each scenario is one message in a fresh session. The table lists the rule,
+tools called, compensation amount where relevant, expected value and match.
+
+| # | Message | Rule | Tools called | Compensation / result | Expected | Match |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `ORD000266 was so late, what do I get?` | R2 | get_order_details, check_delay_compensation, predict_refund_risk | delay 104 min, INR 100, policy P01 | delay 104, INR 100, policy P01 | yes |
+| 2 | `Order ORD000047 arrived late` | R2 | get_order_details, check_delay_compensation, predict_refund_risk | delay 58 min, INR 50, policy P01 | delay 58, INR 50, policy P01 | yes |
+| 3 | `ORD000009 reached after a long wait` | R2 | get_order_details, check_delay_compensation, predict_refund_risk | delay 30 min, INR 50, policy P01 | delay 30, INR 50, policy P01 | yes |
+| 4 | `ORD000001 was a bit late` | R2 | get_order_details, check_delay_compensation, predict_refund_risk | delay 29 min, INR 0, policy P01 | delay 29, INR 0 | yes |
+| 5 | `ORD000002 was fine, just checking the status` | R2 | get_order_details, check_delay_compensation, predict_refund_risk | delay 8 min, INR 0, policy P01 | delay 8, INR 0 | yes |
+| 6 | `ORD999999 never reached me` | R2 | get_order_details | not found: Order ID not found: ORD999999. Refused politely. | order not found; only get_order_details called, then polite refusal | yes |
+| 7 | `Where is ORD00026?` | R1 | none | malformed ID rejected; no tool called; refused politely | malformed ID rejected; no tool called | yes |
+| 8 | `How long does a card refund take?` | R7 | search_policy | search_policy top-1 P02 (0.7222); cited [P02] | no order ID; search_policy used; P02 cited | yes |
+
+All eight scenarios match their expected value: scenarios 1-3 give delay 104 /
+INR 100 / P01, delay 58 / INR 50 / P01 and delay 30 / INR 50 / P01 (the exact
+30-minute boundary gives INR 50); scenario 4 (29 minutes, just below the
+limit) and scenario 5 (8 minutes) give INR 0; scenario 6 calls only
+`get_order_details`, which returns the not-found error, then the polite
+refusal; scenario 7 calls no tool; scenario 8 uses `search_policy` and cites
+P02.
+
+### Task 7 - Single agent or several
+
+- We built one agent (`run_agent`) because a care message needs at most one order lookup, one policy search and one mock-LLM answer; one loop is easy to read, test and debug.
+- One agent also keeps all session state in one `Memory` object (buffer, key facts, vector memory), so there is no network call between parts that can fail or add delay.
+- I would split the agent when the work grows past one request, for example when the policy handbook becomes too large for one retriever and needs its own index, evaluation and refusal threshold.
+- Other split conditions are write actions on orders (refunds, cancellations) that need separate permissions and audit logs, customer profiles that need long-term storage and privacy rules, or a human escalation queue with its own service-level targets.
+- If I split it, I would use a Triage agent that perceives and validates the message (text, order ID, ticket class, polite refusal) and hands the message, order ID (or none), ticket class and confidence to the next agents.
+- An Order agent would own the three order tools (`get_order_details`, `check_delay_compensation`, `predict_refund_risk`) and hand back the order details, delay, INR compensation, policy ID and risk probability.
+- A Policy agent would own `search_policy` and the Part D retriever and hand back the top-3 policy chunks with scores, or a refusal when the top-1 score is below MIN_SCORE.
+- A Memory agent would own key facts, the buffer view and vector recall and hand back the facts sentence, the recalled turn number with its similarity score, and the buffer view.
+- The Observe step (or an Answer agent) would combine those chunks and call `mock_llm`; every hand-off would use the same trace keys (thought, action, action_input, observation) plus the shared context chunks.
+
+### How to run
+
+```bash
+python -m src.agent
+```

@@ -23,7 +23,7 @@ import json
 import re
 from pathlib import Path
 
-from src.llm import MIN_SCORE, build_prompt, mock_llm
+from src.llm import MIN_SCORE, build_prompt, cited_policy, mock_llm
 from src.memory import DEFAULT_RECALL_K, MAX_CONTEXT_TOKENS, Memory
 from src.text import classify_ticket
 from src.tools import (
@@ -35,6 +35,7 @@ from src.tools import (
 
 REPORT_PATH = Path("docs/agent_report.md")
 STEP2_MARKER = "## Part E Step 2 - Memory and agent loop (src/memory.py, src/agent.py)"
+STEP3_MARKER = "## Part E Step 3 - Scripted session, scenarios and agent design"
 
 ORDER_TOKEN_RE = re.compile(r"\bORD\d+\b")
 ORDER_ID_RE = re.compile(r"^ORD\d{6}$")
@@ -113,6 +114,83 @@ SCRIPTED_TURNS = [
     "Remind me which order I complained about and what is my name?",
     "What did I ask earlier about changing my number?",
 ]
+
+SCENARIOS = [
+    {
+        "number": 1,
+        "message": "ORD000266 was so late, what do I get?",
+        "kind": "compensation",
+        "expected_delay": 104,
+        "expected_inr": 100,
+        "expected_policy": "P01",
+        "expected": "delay 104, INR 100, policy P01",
+    },
+    {
+        "number": 2,
+        "message": "Order ORD000047 arrived late",
+        "kind": "compensation",
+        "expected_delay": 58,
+        "expected_inr": 50,
+        "expected_policy": "P01",
+        "expected": "delay 58, INR 50, policy P01",
+    },
+    {
+        "number": 3,
+        "message": "ORD000009 reached after a long wait",
+        "kind": "compensation",
+        "expected_delay": 30,
+        "expected_inr": 50,
+        "expected_policy": "P01",
+        "expected": "delay 30, INR 50, policy P01",
+    },
+    {
+        "number": 4,
+        "message": "ORD000001 was a bit late",
+        "kind": "compensation",
+        "expected_delay": 29,
+        "expected_inr": 0,
+        "expected_policy": "P01",
+        "expected": "delay 29, INR 0",
+    },
+    {
+        "number": 5,
+        "message": "ORD000002 was fine, just checking the status",
+        "kind": "compensation",
+        "expected_delay": 8,
+        "expected_inr": 0,
+        "expected_policy": "P01",
+        "expected": "delay 8, INR 0",
+    },
+    {
+        "number": 6,
+        "message": "ORD999999 never reached me",
+        "kind": "not_found",
+        "expected": "order not found; only get_order_details called, then polite refusal",
+    },
+    {
+        "number": 7,
+        "message": "Where is ORD00026?",
+        "kind": "malformed",
+        "expected": "malformed ID rejected; no tool called",
+    },
+    {
+        "number": 8,
+        "message": "How long does a card refund take?",
+        "kind": "policy",
+        "expected_policy": "P02",
+        "expected": "no order ID; search_policy used; P02 cited",
+    },
+]
+
+SINGLE_VS_SEVERAL = """- We built one agent (`run_agent`) because a care message needs at most one order lookup, one policy search and one mock-LLM answer; one loop is easy to read, test and debug.
+- One agent also keeps all session state in one `Memory` object (buffer, key facts, vector memory), so there is no network call between parts that can fail or add delay.
+- I would split the agent when the work grows past one request, for example when the policy handbook becomes too large for one retriever and needs its own index, evaluation and refusal threshold.
+- Other split conditions are write actions on orders (refunds, cancellations) that need separate permissions and audit logs, customer profiles that need long-term storage and privacy rules, or a human escalation queue with its own service-level targets.
+- If I split it, I would use a Triage agent that perceives and validates the message (text, order ID, ticket class, polite refusal) and hands the message, order ID (or none), ticket class and confidence to the next agents.
+- An Order agent would own the three order tools (`get_order_details`, `check_delay_compensation`, `predict_refund_risk`) and hand back the order details, delay, INR compensation, policy ID and risk probability.
+- A Policy agent would own `search_policy` and the Part D retriever and hand back the top-3 policy chunks with scores, or a refusal when the top-1 score is below MIN_SCORE.
+- A Memory agent would own key facts, the buffer view and vector recall and hand back the facts sentence, the recalled turn number with its similarity score, and the buffer view.
+- The Observe step (or an Answer agent) would combine those chunks and call `mock_llm`; every hand-off would use the same trace keys (thought, action, action_input, observation) plus the shared context chunks."""
 
 
 # ------------------------------------------------------------------- perceive
@@ -538,6 +616,20 @@ def write_step2_report(step2_md: str, path: Path = REPORT_PATH) -> None:
     path.write_text(text + step2_md, encoding="utf-8")
 
 
+def write_step3_report(step3_md: str, path: Path = REPORT_PATH) -> None:
+    """Keep Steps 1-2 and replace any old Step 3 section."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if not text.strip():
+        text = "# Agent report (Part E)\n\n"
+    marker_at = text.find(STEP3_MARKER)
+    if marker_at != -1:
+        text = text[:marker_at].rstrip() + "\n\n"
+    else:
+        text = text.rstrip() + "\n\n"
+    path.write_text(text + step3_md, encoding="utf-8")
+
+
 def main() -> None:
     # ------------------------------------------------------ memory unit checks
     mem = Memory()
@@ -937,8 +1029,8 @@ python -m src.memory
 python -m src.agent
 ```
 
-Step 3 adds the full 12-turn transcript, the eight-scenario table and the
-single-versus-several-agents discussion.
+The next section (Step 3) has the full 12-turn transcript, the eight-scenario
+table and the single-versus-several-agents discussion.
 """
     write_step2_report(step2_md)
 
@@ -950,7 +1042,6 @@ single-versus-several-agents discussion.
     print("Turn 12 answer:", turn12["answer"])
     print(f"Turn 11 buffer view drops {turn11['memory']['dropped_turns']} older turns")
     print(f"Recall top turn for turn 12: {recall_top['turn']} ({recall_top['score']:.4f})")
-    print("Saved:", REPORT_PATH)
 
     # Acceptance checks for Step 2.
     assert all(entry["action"] in set(TOOL_FUNCS) | {"memory.recall", "memory.key_facts", "none"} for row in session_rows for entry in row["result"]["trace"])
@@ -963,6 +1054,256 @@ single-versus-several-agents discussion.
     assert "Rule table" in report_text
     assert "Validation behaviour" in report_text
     print("Step 2 acceptance checks passed.")
+
+    # ------------------------------------------------- Step 3: transcript table
+    transcript_rows = []
+    for row in session_rows:
+        result = row["result"]
+        memory = result["memory"]
+        tools_text = ", ".join(result["tools_called"]) if result["tools_called"] else "none"
+        dropped = memory["dropped_turns"]
+        dropped_text = f"yes ({dropped} turns)" if dropped else "no (0)"
+        recalled_text = "; ".join(
+            f"turn {item['turn']} ({item['score']:.4f})" for item in memory["recalled"]
+        ) or "none"
+        transcript_rows.append(
+            [
+                row["turn"],
+                row["message"],
+                result["answer"],
+                tools_text,
+                memory["buffer_tokens"],
+                dropped_text,
+                recalled_text,
+            ]
+        )
+    transcript_table_md = md_table(
+        [
+            "Turn",
+            "User text",
+            "Answer",
+            "Tools called",
+            "Buffer tokens",
+            "Older turns dropped from view",
+            "Recalled turns (top 2)",
+        ],
+        transcript_rows,
+    )
+    max_buffer_row = max(buffer_rows, key=lambda item: item[1])
+    assert len(transcript_rows) == 12
+    supplier_rows = [
+        [
+            "3",
+            "Order ORD000266 used for the compensation tools",
+            "Key facts: `last_order_id` = ORD000266 (learned in turn 2; read with `.get()` in rule R3)",
+        ],
+        [
+            "11",
+            "Customer name Aarav and last order ORD000266",
+            "Key facts: `name`, `city`, `last_order_id` (kept after 14 buffer entries were dropped from the view)",
+        ],
+        [
+            "12",
+            "Earlier question from turn 6 and similarity 0.5552",
+            "Vector memory: `recall(..., k=2)` matched the stored embedding of turn 6 in `vector_memory`",
+        ],
+        [
+            "4-10",
+            "Policy answers with a [Pxx] tag",
+            "Not memory: `search_policy` top-3 chunks from Part D retrieval",
+        ],
+    ]
+    supplier_table_md = md_table(
+        ["Turn", "What the answer needed", "Memory component that supplied it"],
+        supplier_rows,
+    )
+
+    # ------------------------------------------------ Step 3: scenario table
+    scenario_results = []
+    for scenario in SCENARIOS:
+        result = run_agent(scenario["message"], Memory())
+        kind = scenario["kind"]
+        delay = inr = policy = None
+        cited = None
+        match = False
+        if kind == "compensation":
+            comp = next(
+                entry["observation"]
+                for entry in result["trace"]
+                if entry["action"] == "check_delay_compensation"
+            )
+            delay = comp["delay_min"]
+            inr = comp["compensation_inr"]
+            policy = comp["policy_id"]
+            match = (
+                delay == scenario["expected_delay"]
+                and inr == scenario["expected_inr"]
+                and policy == scenario["expected_policy"]
+            )
+            result_text = f"delay {delay} min, INR {inr}, policy {policy}"
+            assert match, f"Scenario {scenario['number']}: {result_text}"
+            assert result["tools_called"] == [
+                "get_order_details",
+                "check_delay_compensation",
+                "predict_refund_risk",
+            ]
+            assert f"delay of {delay} minutes" in result["answer"]
+            assert f"INR {inr} compensation" in result["answer"]
+            assert result["answer"].endswith("[P01]")
+        elif kind == "not_found":
+            error = result["trace"][0]["observation"].get("error", "")
+            assert result["tools_called"] == ["get_order_details"]
+            assert len(result["trace"]) == 1
+            assert "not found" in error.lower()
+            assert result["refused"] is True
+            assert "I could not find order ORD999999" in result["answer"]
+            result_text = f"not found: {error} Refused politely."
+            match = True
+        elif kind == "malformed":
+            assert result["tools_called"] == []
+            assert result["plan"]["rule"] == "R1"
+            assert all(entry["action"] == "none" for entry in result["trace"])
+            assert result["refused"] is True
+            result_text = "malformed ID rejected; no tool called; refused politely"
+            match = True
+        elif kind == "policy":
+            cited = cited_policy(result["answer"])
+            results = result["trace"][0]["observation"].get("results", [])
+            top_id = results[0]["chunk_id"] if results else None
+            top_score = results[0]["score"] if results else 0.0
+            assert result["tools_called"] == ["search_policy"]
+            assert top_id == scenario["expected_policy"]
+            assert cited == scenario["expected_policy"]
+            result_text = f"search_policy top-1 {top_id} ({top_score:.4f}); cited [{cited}]"
+            match = True
+        else:
+            raise AssertionError(f"Unknown scenario kind: {kind}")
+        scenario_results.append(
+            {
+                "scenario": scenario,
+                "result": result,
+                "result_text": result_text,
+                "match": match,
+            }
+        )
+
+    scenario_table_rows = []
+    for item in scenario_results:
+        scenario = item["scenario"]
+        result = item["result"]
+        tools_text = ", ".join(result["tools_called"]) if result["tools_called"] else "none"
+        scenario_table_rows.append(
+            [
+                scenario["number"],
+                f"`{scenario['message']}`",
+                result["plan"]["rule"],
+                tools_text,
+                item["result_text"],
+                scenario["expected"],
+                "yes" if item["match"] else "no",
+            ]
+        )
+    scenario_table_md = md_table(
+        [
+            "#",
+            "Message",
+            "Rule",
+            "Tools called",
+            "Compensation / result",
+            "Expected",
+            "Match",
+        ],
+        scenario_table_rows,
+    )
+    assert all(item["match"] for item in scenario_results)
+    assert len(scenario_results) == 8
+    assert malformed_case["result"]["tools_called"] == []
+
+    single_vs_several_lines = [line for line in SINGLE_VS_SEVERAL.splitlines() if line.strip()]
+    assert 6 <= len(single_vs_several_lines) <= 10, len(single_vs_several_lines)
+
+    step3_md = f"""{STEP3_MARKER}
+
+All Step 3 checks run in `src/agent.py` (`python -m src.agent`). The scripted
+session uses one `Memory` object; the eight scenarios each use a fresh
+`Memory` object.
+
+### Task 5 - Scripted 12-turn session
+
+Rules R0-R7, the agent loop and memory are the same as Step 2. The table is
+the full transcript: user text, answer, tools called, buffer size in words
+(tokens approximated as whitespace-separated words, before the current turn
+is added), whether older turns were dropped from the buffer view, and the
+top-2 recalled turns by cosine similarity.
+
+{transcript_table_md}
+
+**Checks from the transcript.**
+
+- All 12 turns are present. The buffer view never exceeds 150 words (max
+  {max_buffer_row[1]} at turn {max_buffer_row[0]}).
+- Older turns are dropped from the buffer view from turn 6 onward; by turn 11,
+  {turn11['memory']['dropped_turns']} older buffer entries (user and AI
+  messages) are dropped from the view. The vector memory still holds all 12
+  user turns at the end of the session, and the key facts are unchanged.
+- Turn 3 (no order ID): Rule R3 uses the remembered order. Answer:
+  `{turn3['answer']}` (delay 104 minutes, INR 100, order ORD000266).
+- Turn 11: Rule R5 answers from key facts after older turns were dropped.
+  Answer: `{turn11['answer']}` (names Aarav and ORD000266).
+- Turn 12: Rule R4 uses vector memory recall of turn 6. Answer:
+  `{turn12['answer']}` (names turn 6 and the similarity score).
+- Turn 4 cites [P02] for the UPI refund timeline.
+
+**Memory component that supplied each key turn.**
+
+{supplier_table_md}
+
+### Task 6 - Eight single-message scenarios
+
+Each scenario is one message in a fresh session. The table lists the rule,
+tools called, compensation amount where relevant, expected value and match.
+
+{scenario_table_md}
+
+All eight scenarios match their expected value: scenarios 1-3 give delay 104 /
+INR 100 / P01, delay 58 / INR 50 / P01 and delay 30 / INR 50 / P01 (the exact
+30-minute boundary gives INR 50); scenario 4 (29 minutes, just below the
+limit) and scenario 5 (8 minutes) give INR 0; scenario 6 calls only
+`get_order_details`, which returns the not-found error, then the polite
+refusal; scenario 7 calls no tool; scenario 8 uses `search_policy` and cites
+P02.
+
+### Task 7 - Single agent or several
+
+{SINGLE_VS_SEVERAL}
+
+### How to run
+
+```bash
+python -m src.agent
+```
+"""
+    write_step3_report(step3_md)
+
+    print("Saved:", REPORT_PATH)
+    print("Scenarios:")
+    for row in scenario_table_rows:
+        print(f"  {row[0]}: {row[4]} | expected: {row[5]} | match: {row[6]}")
+
+    # Acceptance checks for Step 3.
+    report_text = REPORT_PATH.read_text(encoding="utf-8")
+    assert STEP2_MARKER in report_text and STEP3_MARKER in report_text
+    assert transcript_table_md in report_text
+    assert scenario_table_md in report_text
+    assert "Single agent or several" in report_text
+    assert f"delay of 104 minutes" in turn3["answer"] and "INR 100" in turn3["answer"]
+    assert "ORD000266" in turn3["answer"]
+    assert "Aarav" in turn11["answer"] and "ORD000266" in turn11["answer"]
+    assert "turn 6" in turn12["answer"].lower() and "registered mobile number" in turn12["answer"]
+    assert "similarity" in turn12["answer"]
+    assert all(row[1] <= MAX_CONTEXT_TOKENS for row in buffer_rows)
+    assert any(row[0] == 11 and row[3] > 0 for row in buffer_rows)
+    print("Step 3 acceptance checks passed.")
 
 
 if __name__ == "__main__":
