@@ -58,7 +58,8 @@ python -m src.text                 # models/ticket_tfidf_v1.pkl, models/ticket_m
 python -m src.rag                  # policy chunk store, docs/rag_report.md (Steps 1-2)
 python -m src.llm                  # grounded prompt checks, docs/rag_report.md (Step 3)
 python -m src.tools                # agent tools checks, docs/agent_report.md (Step 1)
-python -m src.agent                # docs/agent_report.md
+python -m src.memory               # memory unit checks (buffer, key facts, recall, 150-word guard)
+python -m src.agent                # agent loop + validation checks, docs/agent_report.md (Step 2)
 uvicorn app:app --host 127.0.0.1 --port 8000   # local API (docs at /docs)
 ```
 
