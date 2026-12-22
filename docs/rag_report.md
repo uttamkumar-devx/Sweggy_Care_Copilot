@@ -127,3 +127,98 @@ Timelines), which is the correct policy for this question.
 Step 2 will add the retrieval evaluation for the 12 labelled questions:
 hit@1 and hit@3 for the section chunker, the fixed-size chunker and a keyword
 baseline.
+
+## Part D Step 2 - Retrieval evaluation
+
+The 12 labelled in-scope questions from the brief are stored in
+`LABELLED_QUESTIONS` in `src/rag.py`, each with its correct policy ID. Three
+methods are scored: semantic retrieval over the 12 section chunks, semantic
+retrieval over the fixed-size chunks, and a keyword baseline.
+
+How each method is scored:
+
+- **Section chunker (semantic):** hit if the returned policy ID (chunk ID)
+  equals the correct policy ID.
+- **Fixed-size chunker (semantic):** hit if a returned fixed chunk overlaps the
+  text of the correct policy section (character ranges of the chunk and the
+  section intersect), as the brief defines for fixed-size chunks.
+- **Keyword baseline:** uses the 12 section chunks. The query and each chunk
+  are lowercased, split into words and digits, and scikit-learn's
+  `ENGLISH_STOP_WORDS` are removed. A chunk's score is the number of distinct
+  query words it contains. Higher score ranks first; ties go to the earlier
+  policy in handbook order (P01 first). Hit rules are the same as the section
+  chunker.
+
+### Hit@1 and hit@3 (counts out of 12 and percentages)
+
+| Method | hit@1 | hit@1 % | hit@3 | hit@3 % |
+| --- | --- | --- | --- | --- |
+| Section chunker (semantic, 12 chunks) | 10/12 | 83.33% | 11/12 | 91.67% |
+| Fixed-size chunker (semantic, 200 chars) | 10/12 | 83.33% | 11/12 | 91.67% |
+| Keyword baseline (section chunks) | 5/12 | 41.67% | 8/12 | 66.67% |
+
+### Top-1 result of each method for every question
+
+| # | Question | Correct | Section chunker top-1 | Fixed-size chunker top-1 | Keyword top-1 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | My food reached after an hour, do I get anything for the wait? | P01 | P04 (miss, 0.4460) | F005 (miss, 0.4105) | P04 (miss, score 2) |
+| 2 | How long until the money is back in my bank account after cancelling? | P02 | P02 (hit, 0.5340) | F003 (hit, 0.4818) | P05 (miss, score 1) |
+| 3 | They forgot to include my raita | P03 | P03 (hit, 0.3080) | F004 (hit, 0.2740) | P01 (miss, score 0) |
+| 4 | The biryani was stone cold and soggy when it arrived | P04 | P04 (hit, 0.2763) | F005 (hit, 0.2488) | P04 (hit, score 1) |
+| 5 | Amount debited from my UPI but the order did not go through | P05 | P05 (hit, 0.5190) | F006 (hit, 0.4708) | P02 (miss, score 2) |
+| 6 | Can I pay by cash for a 3000 rupee order? | P06 | P06 (hit, 0.5507) | F008 (hit, 0.4994) | P01 (miss, score 1) |
+| 7 | I changed my mind right after placing the order, any charge? | P07 | P07 (hit, 0.4088) | F009 (hit, 0.4781) | P07 (hit, score 3) |
+| 8 | Can I use two coupons together? | P08 | P08 (hit, 0.4246) | F010 (hit, 0.3796) | P01 (miss, score 0) |
+| 9 | I got a new SIM and need to update my registered number | P09 | P09 (hit, 0.4905) | F011 (hit, 0.3646) | P09 (hit, score 2) |
+| 10 | The app freezes whenever I open the cart | P10 | P10 (hit, 0.5306) | F013 (hit, 0.4110) | P10 (hit, score 1) |
+| 11 | Do Gold members pay delivery fee on small orders? | P11 | P11 (hit, 0.6623) | F008 (miss, 0.4840) | P11 (hit, score 4) |
+| 12 | Nobody solved my issue for three days, who do I talk to? | P12 | P03 (miss, 0.3322) | F015 (hit, 0.3044) | P02 (miss, score 1) |
+
+### Keyword failures and the vocabulary gap
+
+Questions where the keyword baseline has the wrong top-1 (7 of 12). Five of
+these are fixed by semantic section retrieval at top-1 (questions
+2, 3, 5, 6, 8); for questions 1 and 12 the
+semantic section top-1 also misses.
+
+| # | Question | Correct | Keyword top-1 | Semantic section top-1 | Vocabulary gap (one phrase) |
+| --- | --- | --- | --- | --- | --- |
+| 1 | My food reached after an hour, do I get anything for the wait? | P01 | P04 (score 2) | P04 (miss) | Question says 'food', 'reached', 'hour', 'wait'; P01 says 'order arrives', 'minutes', 'ETA'. 'food' and 'hour' match P04 (food complaints), so keywords pick P04. |
+| 2 | How long until the money is back in my bank account after cancelling? | P02 | P05 (score 1) | P02 (hit) | Question says 'money', 'bank account', 'cancelling'; P02 says 'refunds', 'payment method', 'approved'. No content word is shared. |
+| 3 | They forgot to include my raita | P03 | P01 (score 0) | P03 (hit) | Question says 'forgot to include', 'raita'; P03 says 'missing or incorrect item'. No word is shared (raita is not in the handbook); all scores are 0, so the tie picks P01. |
+| 5 | Amount debited from my UPI but the order did not go through | P05 | P02 (score 2) | P05 (hit) | Question says 'debited', 'UPI', 'went through'; P05 says 'deducted', 'money', 'confirmed'. 'UPI' also appears in P02 (UPI refunds), so P02 wins on count. |
+| 6 | Can I pay by cash for a 3000 rupee order? | P06 | P01 (score 1) | P06 (hit) | Question says 'pay', 'cash', 'rupee', 'order'; P06 says 'paid', 'cash', 'INR', 'orders'. Word forms differ, so 'cash' ties at 1 with three earlier policies that contain 'order'. |
+| 8 | Can I use two coupons together? | P08 | P01 (score 0) | P08 (hit) | Question says 'coupons', 'two together'; P08 says 'promo code', 'combinable'. No content word is shared; all scores are 0, so the tie picks P01. |
+| 12 | Nobody solved my issue for three days, who do I talk to? | P12 | P02 (score 1) | P03 (miss) | Question says 'solved', 'issue', 'days', 'talk'; P12 says 'ticket', 'unresolved', 'escalated', 'executive'. No content word is shared. |
+
+### Semantic retrieval failures (hit@1)
+
+Section chunker failures (hit@1 = 10/12). Question 1 still has P01 in
+the top three, so section hit@3 = 11/12.
+
+| # | Question | Correct | Top-1 | Likely reason |
+| --- | --- | --- | --- | --- |
+| 1 | My food reached after an hour, do I get anything for the wait? | P01 | P04 | The question describes a late order with 'food', 'reached', 'hour' and 'wait', words that also fit P04 food complaints. P04 scores 0.4460 and beats P01, which is still second (hit@3). |
+| 12 | Nobody solved my issue for three days, who do I talk to? | P12 | P03 | The question asks who to talk to after three days, but P12 uses 'ticket', 'unresolved', '48 hours', 'escalated' and 'senior care executive'. The embedding does not connect 'issue for three days' to 'unresolved 48 hours', so P12 falls outside the top three. |
+
+Fixed-size chunker failures (hit@1 = 10/12, hit@3 = 11/12):
+
+| # | Question | Correct | Top-1 | Likely reason |
+| --- | --- | --- | --- | --- |
+| 1 | My food reached after an hour, do I get anything for the wait? | P01 | F005 | F005 covers P04 (food quality), for the same reason as the section miss: 'food' and 'hour' fit P04. P01 is still in the top three through F001. |
+| 11 | Do Gold members pay delivery fee on small orders? | P11 | F008 | P11 is split mid-word across F013 ('...Gold members get free delive') and F014 ('ry on orders above 199 INR...'), and F008 (P06 Cash on Delivery, with 'Delivery' and 'orders') scores higher for 'pay delivery fee on small orders'. P11 is not in the fixed top three. |
+
+### Reading the results
+
+Semantic section retrieval has the best hit@1 (10/12) and hit@3
+(11/12). The fixed-size chunker ties these counts, but its hits can
+come from a boundary chunk that only overlaps a small part of a policy, and
+question 11 shows its main weakness: a fixed cut splits P11 mid-word, so the
+whole policy is not in one chunk and P11 drops out of the top three. The
+keyword baseline has the lowest hit@1 (5/12) because exact word
+matching misses synonyms and different word forms ('coupons' vs 'promo code',
+'debited' vs 'deducted', 'raita' vs 'missing item').
+
+Step 3 will add `build_prompt`, `prompts/system_prompt.md`, `mock_llm`,
+`answer(query)` with `MIN_SCORE`, the hallucination check and the RAG versus
+fine-tuning section.
