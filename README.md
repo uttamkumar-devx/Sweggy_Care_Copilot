@@ -110,6 +110,7 @@ Never edit them by hand. All cleaning writes new files to `data/processed/`.
 | pandas | 3.1.2 |
 | scikit-learn | 1.9.1 |
 | XGBoost | 3.2.0 |
+| NLTK | 3.10.4 |
 | joblib | 1.6.0 |
 | PyTorch (CPU) | 2.16.0 |
 | sentence-transformers | 6.3.0 |
