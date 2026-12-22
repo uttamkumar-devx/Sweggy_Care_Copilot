@@ -1,30 +1,39 @@
-"""Part B, Step 2: train, compare and tune refund-risk models.
+"""Part B, Steps 2 and 3: train, compare, tune, interpret and version the
+refund-risk models.
 
 Part B split:
     Step 1 (src/segments.py): customer segmentation.
     Step 2 (this file): split, baselines, three models, cross-validation,
         tuning and the cost-based decision threshold.
-    Step 3 (later): interpretation, fairness, versioning and prediction helpers.
+    Step 3 (this file + src/predict.py): L1/L2 comparison, feature importance,
+        fairness check, model versioning, registry and prediction helpers.
 
 Run from the repository root:
     python -m src.train
 
 Reads:
     data/processed/orders_model.csv
-    docs/modelling_report.md (keeps the Step 1 section and appends Step 2)
+    docs/modelling_report.md (keeps Step 1 and replaces Steps 2 and 3)
 
 Writes:
     docs/modelling_report.md
     src/predict.py (sets RISK_THRESHOLD)
+    models/model_v1.pkl
+    models/model_v2.pkl
+    models/model_registry.md
 """
 from __future__ import annotations
 
+import datetime
 import re
+import tempfile
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     confusion_matrix,
@@ -49,6 +58,10 @@ from src.features import DISTANCE_LABELS, ONE_HOT_COLUMNS
 ORDERS_MODEL_PATH = Path("data/processed/orders_model.csv")
 REPORT_PATH = Path("docs/modelling_report.md")
 PREDICT_PATH = Path("src/predict.py")
+MODELS_DIR = Path("models")
+MODEL_V1_PATH = MODELS_DIR / "model_v1.pkl"
+MODEL_V2_PATH = MODELS_DIR / "model_v2.pkl"
+REGISTRY_PATH = MODELS_DIR / "model_registry.md"
 
 TARGET = "refund_requested"
 RANDOM_STATE = 42
@@ -63,6 +76,11 @@ RF_GRID_MAX_DEPTH = [6, 10, 14]
 RF_GRID_MIN_SAMPLES_LEAF = [1, 2, 4]
 XGB_RANDOM_N_ITER = 15
 STEP2_MARKER = "## Part B Step 2 - Refund-risk models"
+STEP3_MARKER = "## Part B Step 3 - Interpretation, fairness and versioning"
+L1L2_C = 1.0
+L1L2_SOLVER = "liblinear"
+PERMUTATION_REPEATS = 10
+FAIRNESS_GROUPS = ["Metro", "Tier-2"]
 
 SEGMENT_LEVELS = [0, 1, 2]
 SEGMENT_COLUMNS = [f"segment_{seg}" for seg in SEGMENT_LEVELS]
@@ -204,6 +222,18 @@ def append_step2_report(step2_md: str, path: Path = REPORT_PATH) -> None:
     else:
         text = text.rstrip() + "\n\n"
     path.write_text(text + step2_md, encoding="utf-8")
+
+
+def append_step3_report(step3_md: str, path: Path = REPORT_PATH) -> None:
+    """Keep Step 1 and Step 2, and replace any old Step 3 section."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    marker_at = text.find(STEP3_MARKER)
+    if marker_at != -1:
+        text = text[:marker_at].rstrip() + "\n\n"
+    else:
+        text = text.rstrip() + "\n\n"
+    path.write_text(text + step3_md, encoding="utf-8")
 
 
 def overfit_bullet(name: str, train_auc: float, cv_mean: float) -> str:
@@ -409,6 +439,242 @@ hyperparameter and champion choices above used training data and
 cross-validation only.
 """
     append_step2_report(step2_md, path=path)
+
+
+def fit_regularized_logreg(X_train: pd.DataFrame, y_train: pd.Series, l1_ratio: float):
+    """Fit a scaled logistic regression with L2 (0.0) or L1 (1.0) penalty.
+
+    sklearn 1.9 uses l1_ratio instead of the deprecated penalty argument.
+    liblinear is used because it supports L1, and it is used for both fits so
+    the two penalties are compared with the same solver, C and data.
+    """
+    model = Pipeline(
+        [
+            ("scaler", StandardScaler()),
+            (
+                "logreg",
+                LogisticRegression(
+                    C=L1L2_C,
+                    l1_ratio=l1_ratio,
+                    solver=L1L2_SOLVER,
+                    max_iter=1000,
+                    random_state=RANDOM_STATE,
+                ),
+            ),
+        ]
+    )
+    model.fit(X_train, y_train)
+    return model
+
+
+def fairness_by_group(
+    y_true: np.ndarray,
+    proba: np.ndarray,
+    groups: np.ndarray,
+    threshold: float,
+    group_levels: list[str] = FAIRNESS_GROUPS,
+) -> tuple[dict, list[list]]:
+    """Predicted-risky share and recall/precision for each city_tier group."""
+    y_true = np.asarray(y_true, dtype=int)
+    predicted = (np.asarray(proba, dtype=float) >= threshold).astype(int)
+    details: dict[str, dict] = {}
+    rows: list[list] = []
+    for group in group_levels:
+        mask = np.asarray(groups) == group
+        y_g = y_true[mask]
+        p_g = predicted[mask]
+        n = int(mask.sum())
+        positives = int((y_g == 1).sum())
+        tp = int(((p_g == 1) & (y_g == 1)).sum())
+        fp = int(((p_g == 1) & (y_g == 0)).sum())
+        fn = int(((p_g == 0) & (y_g == 1)).sum())
+        flag_share = float(p_g.mean()) if n else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        details[group] = {
+            "n": n,
+            "positives": positives,
+            "flag_share": flag_share,
+            "recall": recall,
+            "precision": precision,
+        }
+        rows.append(
+            [
+                group,
+                n,
+                positives,
+                f"{flag_share:.4f}",
+                f"{recall:.4f}",
+                f"{precision:.4f}",
+            ]
+        )
+    return details, rows
+
+
+def gap_verdict(gap: float) -> str:
+    """Return a short acceptability statement for one absolute gap."""
+    if gap <= 0.05:
+        return f"**{gap:.4f}**, which I consider acceptable for this project."
+    if gap <= 0.15:
+        return (
+            f"**{gap:.4f}**, which is borderline; I treat it as acceptable only "
+            "as an indicative result because the Tier-2 group is small."
+        )
+    return f"**{gap:.4f}**, which I consider not acceptable."
+
+
+def write_registry(rows: list[list], path: Path = REGISTRY_PATH) -> None:
+    """Write models/model_registry.md with one row per saved model version."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = md_table(
+        [
+            "Version",
+            "File name",
+            "Training data file",
+            "Model type",
+            "Key hyperparameters",
+            "Test ROC AUC",
+            "Test F1",
+            "Date",
+        ],
+        rows,
+    )
+    text = (
+        "# Model registry\n\n"
+        "All models are trained on `data/processed/orders_model.csv` and saved "
+        "with joblib. `RISK_THRESHOLD` in `src/predict.py` is the decision "
+        "threshold for both versions.\n\n"
+        f"{table}\n"
+    )
+    path.write_text(text, encoding="utf-8")
+
+
+def write_step3_report(
+    l1l2_rows: list[list],
+    l1_removed: list[str],
+    l2_zero: int,
+    l1_zero: int,
+    n_features: int,
+    rf_oob: float,
+    importance_rows: list[list],
+    no_signal_features: list[str],
+    top_names: list[str],
+    fairness_rows: list[list],
+    fairness: dict,
+    risk_threshold: float,
+    version_rows: list[list],
+    v1_name: str,
+    v2_name: str,
+    path: Path = REPORT_PATH,
+) -> None:
+    """Write the Step 3 sections and append them to the modelling report."""
+    l1l2_md = md_table(
+        [
+            "Regularization",
+            "l1_ratio",
+            "C",
+            "Solver",
+            "Zero coefficients",
+            "Features removed by L1",
+            "Test ROC AUC",
+        ],
+        l1l2_rows,
+    )
+    importance_md = md_table(
+        ["Feature", "Impurity importance", "Permutation importance (ROC AUC loss)"],
+        importance_rows,
+    )
+    fairness_md = md_table(
+        [
+            "city_tier group",
+            "Test sample size",
+            "Positive orders",
+            "Share predicted risky",
+            "Recall",
+            "Precision",
+        ],
+        fairness_rows,
+    )
+    removed_text = ", ".join(f"`{name}`" for name in l1_removed) if l1_removed else "none"
+    no_signal_text = (
+        ", ".join(f"`{name}`" for name in no_signal_features)
+        if no_signal_features
+        else "none"
+    )
+    metro, tier2 = fairness["Metro"], fairness["Tier-2"]
+    parity_gap = abs(metro["flag_share"] - tier2["flag_share"])
+    recall_gap = abs(metro["recall"] - tier2["recall"])
+    precision_gap = abs(metro["precision"] - tier2["precision"])
+
+    step3_md = f"""{STEP3_MARKER}
+
+### L2 and L1 regularization
+
+Both logistic regressions use the same scaled training data, the same strength
+`C={L1L2_C}` and the same solver `{L1L2_SOLVER}`, which supports L1 (the
+default `lbfgs` solver does not). In scikit-learn 1.9 the penalty is chosen
+with `l1_ratio`: `0.0` is L2 and `1.0` is L1. The scaler is fitted on the
+training part only.
+
+{l1l2_md}
+
+L2 keeps all {n_features} coefficients non-zero ({l2_zero} are exactly zero).
+L1 sets **{l1_zero} of {n_features}** coefficients to exactly zero. The
+features L1 removes are: {removed_text}.
+
+### Feature importance of the random forest
+
+The tuned random forest (`n_estimators={300}, max_depth=6,
+min_samples_leaf=4`) has an out-of-bag accuracy of **{rf_oob:.4f}** (the
+untuned random forest had OOB accuracy 0.9050). Impurity importance from the
+random forest and permutation importance on the test set
+(`scoring="roc_auc"`, {PERMUTATION_REPEATS} repeats, `random_state=42`) for
+the ten most important features:
+
+{importance_md}
+
+Permutation importance is negative or almost zero for {no_signal_text}, so
+these features carry no real signal in this model. Impurity importance can
+rank them high because trees can split on noise; permutation importance also
+shows no value when a feature is redundant with a close copy (for example
+`delivery_distance_km` and the distance bands).
+
+The top features ({top_names[0]}, {top_names[1]}, {top_names[2]}) make business
+sense: refund requests follow late deliveries, and these three columns measure
+how much later than promised the order arrived. None of the top features is an
+identifier or a copy of the target.
+
+### Fairness check at RISK_THRESHOLD
+
+The champion ({v2_name}) is evaluated on the test set at
+`RISK_THRESHOLD = {risk_threshold!r}` for the two `city_tier` groups.
+"Share predicted risky" is the demographic parity measure; recall and
+precision are the equalized-odds measures.
+
+{fairness_md}
+
+- Demographic parity gap (share predicted risky): {gap_verdict(parity_gap)}
+- Recall gap: {gap_verdict(recall_gap)}
+- Precision gap: {gap_verdict(precision_gap)}
+
+Limitation: Tier-2 has only {tier2['positives']} positive test orders, so these
+gaps are indicative only. If a gap is not acceptable, one concrete mitigation
+is to collect more Tier-2 refund examples and give the `city_tier` group a
+higher sample weight during training, then re-measure the gaps on a larger
+test set.
+
+### Model versioning
+
+- `models/model_v1.pkl`: the best untuned baseline by cross-validated ROC AUC
+  ({v1_name}).
+- `models/model_v2.pkl`: the tuned champion ({v2_name}).
+
+Both files are saved with joblib, and `models/model_registry.md` lists file
+name, training data, model type, key hyperparameters, test ROC AUC, test F1
+and date for each version. `src/predict.py` provides `load_model(version)`,
+`predict_one(order_dict)` and `predict_batch(input_csv, output_csv)`.
+"""
+    append_step3_report(step3_md, path=path)
 
 
 def main() -> None:
@@ -761,7 +1027,217 @@ def main() -> None:
         risk_threshold=risk_threshold,
         cheapest_cost=cheapest_cost,
     )
+    # ------------------------------------------------------------ Step 3
+    # 7. L2 and L1 logistic regression on the same training data.
+    l2_model = fit_regularized_logreg(X_train, y_train, 0.0)
+    l1_model = fit_regularized_logreg(X_train, y_train, 1.0)
+    l2_coef = l2_model.named_steps["logreg"].coef_[0]
+    l1_coef = l1_model.named_steps["logreg"].coef_[0]
+    l2_zero = int((l2_coef == 0).sum())
+    l1_zero = int((l1_coef == 0).sum())
+    l1_removed = [
+        name for name, coef in zip(FEATURE_COLUMNS, l1_coef) if coef == 0
+    ]
+    l2_auc = float(
+        roc_auc_score(y_test, l2_model.predict_proba(X_test)[:, 1])
+    )
+    l1_auc = float(
+        roc_auc_score(y_test, l1_model.predict_proba(X_test)[:, 1])
+    )
+    l1l2_rows = [
+        [
+            "L2",
+            "0.0",
+            f"{L1L2_C}",
+            L1L2_SOLVER,
+            f"{l2_zero} of {len(FEATURE_COLUMNS)}",
+            "none (L2 does not remove features)",
+            f"{l2_auc:.4f}",
+        ],
+        [
+            "L1",
+            "1.0",
+            f"{L1L2_C}",
+            L1L2_SOLVER,
+            f"{l1_zero} of {len(FEATURE_COLUMNS)}",
+            ", ".join(l1_removed) if l1_removed else "none",
+            f"{l1_auc:.4f}",
+        ],
+    ]
+    print("\nL1/L2 regularization comparison:")
+    print(md_table(
+        [
+            "Regularization",
+            "l1_ratio",
+            "C",
+            "Solver",
+            "Zero coefficients",
+            "Features removed by L1",
+            "Test ROC AUC",
+        ],
+        l1l2_rows,
+    ))
+    print("L1 removed features:", l1_removed)
+
+    # Random forest importance: refit the tuned parameters with OOB enabled.
+    rf_final = RandomForestClassifier(
+        **rf_search.best_params_,
+        oob_score=True,
+        random_state=RANDOM_STATE,
+        n_jobs=1,
+    )
+    rf_final.fit(X_train, y_train)
+    rf_oob = float(rf_final.oob_score_)
+    impurity = pd.Series(
+        rf_final.feature_importances_, index=list(X_train.columns)
+    ).sort_values(ascending=False)
+    top10_names = list(impurity.head(10).index)
+    perm = permutation_importance(
+        rf_final,
+        X_test,
+        y_test,
+        scoring=CV_SCORING,
+        n_repeats=PERMUTATION_REPEATS,
+        random_state=RANDOM_STATE,
+        n_jobs=1,
+    )
+    perm_mean = pd.Series(perm.importances_mean, index=list(X_test.columns))
+    importance_rows = [
+        [name, f"{impurity[name]:.4f}", f"{perm_mean[name]:.4f}"]
+        for name in top10_names
+    ]
+    no_signal_features = [
+        name for name in top10_names if float(perm_mean[name]) <= 0.001
+    ]
+    print(f"\nTuned random forest OOB accuracy: {rf_oob:.4f}")
+    print("\nTop 10 random forest features (impurity and permutation importance):")
+    print(md_table(
+        ["Feature", "Impurity importance", "Permutation importance (ROC AUC loss)"],
+        importance_rows,
+    ))
+    print("Features with no real signal (permutation mean <= 0.001):", no_signal_features)
+
+    # 8. Fairness at RISK_THRESHOLD on the test set.
+    test_tier = df.loc[test_idx, "city_tier"].to_numpy()
+    fairness, fairness_rows = fairness_by_group(
+        y_test.to_numpy(), champion_proba, test_tier, risk_threshold
+    )
+    print("\nFairness check at RISK_THRESHOLD", risk_threshold, ":")
+    print(md_table(
+        [
+            "city_tier group",
+            "Test sample size",
+            "Positive orders",
+            "Share predicted risky",
+            "Recall",
+            "Precision",
+        ],
+        fairness_rows,
+    ))
+    for group in FAIRNESS_GROUPS:
+        print(f"  {group}: {fairness[group]}")
+
+    # 9. Versioning: best untuned baseline by CV as v1, champion as v2.
+    baseline_candidates = [
+        (
+            "Logistic regression",
+            lr_model,
+            lr_cv_mean,
+            lr_metrics,
+            "C=1.0, max_iter=1000, solver=lbfgs, StandardScaler",
+        ),
+        (
+            "Random forest",
+            rf_model,
+            rf_cv_mean,
+            rf_metrics,
+            "n_estimators=300, oob_score=True",
+        ),
+        (
+            "XGBoost",
+            xgb_model,
+            xgb_cv_mean,
+            xgb_metrics,
+            "defaults, tree_method=hist, eval_metric=logloss",
+        ),
+    ]
+    v1_name, v1_model, v1_cv, v1_metrics, v1_params = max(
+        baseline_candidates, key=lambda item: item[2]
+    )
+    if champion_name.startswith("Random"):
+        champion_metrics = rf_tuned_metrics
+        champion_params = rf_best_params
+    else:
+        champion_metrics = xgb_tuned_metrics
+        champion_params = xgb_best_params
+    v2_name = champion_name
+
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    joblib.dump(v1_model, MODEL_V1_PATH)
+    joblib.dump(champion, MODEL_V2_PATH)
+    today = datetime.date.today().isoformat()
+    training_data = ORDERS_MODEL_PATH.as_posix()
+    version_rows = [
+        [
+            "v1",
+            MODEL_V1_PATH.name,
+            training_data,
+            f"{v1_name} (untuned baseline)",
+            v1_params,
+            f"{v1_metrics['roc_auc']:.4f}",
+            f"{v1_metrics['f1']:.4f}",
+            today,
+        ],
+        [
+            "v2",
+            MODEL_V2_PATH.name,
+            training_data,
+            f"{champion_name.replace(' (tuned)', '')} (tuned champion)",
+            champion_params,
+            f"{champion_metrics['roc_auc']:.4f}",
+            f"{champion_metrics['f1']:.4f}",
+            today,
+        ],
+    ]
+    write_registry(version_rows)
+    print("\nSaved:", MODEL_V1_PATH, f"(v1: {v1_name}, CV ROC AUC {v1_cv:.4f})")
+    print("Saved:", MODEL_V2_PATH, f"(v2: {v2_name}, CV ROC AUC {champion_cv_score:.4f})")
+    print("Saved:", REGISTRY_PATH)
+    print(md_table(
+        [
+            "Version",
+            "File name",
+            "Training data file",
+            "Model type",
+            "Key hyperparameters",
+            "Test ROC AUC",
+            "Test F1",
+            "Date",
+        ],
+        version_rows,
+    ))
+
     print("Saved:", REPORT_PATH)
+
+    # Write Step 2 first, then Step 3 so Step 3 follows it.
+    write_step3_report(
+        l1l2_rows=l1l2_rows,
+        l1_removed=l1_removed,
+        l2_zero=l2_zero,
+        l1_zero=l1_zero,
+        n_features=len(FEATURE_COLUMNS),
+        rf_oob=rf_oob,
+        importance_rows=importance_rows,
+        no_signal_features=no_signal_features,
+        top_names=top10_names,
+        fairness_rows=fairness_rows,
+        fairness=fairness,
+        risk_threshold=risk_threshold,
+        version_rows=version_rows,
+        v1_name=v1_name,
+        v2_name=v2_name,
+    )
+    print("Appended Step 3 sections to", REPORT_PATH)
 
     # Acceptance checks.
     assert n_train == 3200 and n_test == 800
@@ -783,6 +1259,50 @@ def main() -> None:
     predict_text = PREDICT_PATH.read_text(encoding="utf-8")
     assert f"RISK_THRESHOLD = {risk_threshold!r}" in predict_text
     print("\nStep 2 acceptance checks passed.")
+
+    # Step 3 acceptance checks.
+    assert l2_zero == int((l2_coef == 0).sum())
+    assert l1_zero == int((l1_coef == 0).sum())
+    assert len(l1_removed) == l1_zero
+    assert l1_zero > 0 and l2_zero == 0
+    assert len(importance_rows) == 10
+    assert len(top10_names) == 10
+    assert sum(fairness[g]["n"] for g in FAIRNESS_GROUPS) == n_test
+    assert all(fairness[g]["positives"] > 0 for g in FAIRNESS_GROUPS)
+    assert MODEL_V1_PATH.exists() and MODEL_V2_PATH.exists()
+    assert REGISTRY_PATH.exists()
+    registry_text = REGISTRY_PATH.read_text(encoding="utf-8")
+    assert "model_v1.pkl" in registry_text and "model_v2.pkl" in registry_text
+    assert f"{v1_metrics['roc_auc']:.4f}" in registry_text
+    assert f"{champion_metrics['roc_auc']:.4f}" in registry_text
+
+    # load_model, predict_one and predict_batch must work and agree.
+    from src.predict import load_model, predict_batch, predict_one
+
+    loaded_v1 = load_model("v1")
+    loaded_v2 = load_model("v2")
+    assert loaded_v1 is not None and loaded_v2 is not None
+    clean = pd.read_csv("data/processed/orders_clean.csv").set_index("order_id")
+    order_columns = [c for c in clean.columns if c != "refund_requested"]
+    sample_ids = df.loc[test_idx[:20], "order_id"].tolist()
+    sample_orders = clean.loc[sample_ids, order_columns].reset_index(drop=True)
+    one_probs = np.array(
+        [predict_one(row.to_dict()) for _, row in sample_orders.iterrows()],
+        dtype=float,
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        in_csv = Path(tmp) / "orders_in.csv"
+        out_csv = Path(tmp) / "orders_out.csv"
+        sample_orders.to_csv(in_csv, index=False)
+        batch_result = predict_batch(in_csv, out_csv)
+        batch_probs = batch_result["risk_probability"].to_numpy(dtype=float)
+        assert out_csv.exists()
+    assert np.max(np.abs(batch_probs - one_probs)) < 1e-9
+    assert set(batch_result.columns) >= {"order_id", "risk_probability", "risk_flag"}
+    assert \
+        (batch_result["risk_flag"].to_numpy()
+         == (batch_probs >= risk_threshold).astype(int)).all()
+    print("Step 3 acceptance checks passed.")
 
 
 if __name__ == "__main__":

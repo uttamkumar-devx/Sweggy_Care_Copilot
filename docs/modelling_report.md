@@ -199,3 +199,88 @@ Limitation: choosing this threshold uses test-set labels and costs, which is
 the one test-set exception allowed for Part B in the brief; all model,
 hyperparameter and champion choices above used training data and
 cross-validation only.
+
+## Part B Step 3 - Interpretation, fairness and versioning
+
+### L2 and L1 regularization
+
+Both logistic regressions use the same scaled training data, the same strength
+`C=1.0` and the same solver `liblinear`, which supports L1 (the
+default `lbfgs` solver does not). In scikit-learn 1.9 the penalty is chosen
+with `l1_ratio`: `0.0` is L2 and `1.0` is L1. The scaler is fitted on the
+training part only.
+
+| Regularization | l1_ratio | C | Solver | Zero coefficients | Features removed by L1 | Test ROC AUC |
+| --- | --- | --- | --- | --- | --- | --- |
+| L2 | 0.0 | 1.0 | liblinear | 0 of 43 | none (L2 does not remove features) | 0.7838 |
+| L1 | 1.0 | 1.0 | liblinear | 9 of 43 | delivery_distance_km, promised_eta_min, value_per_item, cuisine_category_North Indian, payment_mode_Wallet, distance_band_2-4 km, distance_band_4-6 km, segment_1, segment_2 | 0.7872 |
+
+L2 keeps all 43 coefficients non-zero (0 are exactly zero).
+L1 sets **9 of 43** coefficients to exactly zero. The
+features L1 removes are: `delivery_distance_km`, `promised_eta_min`, `value_per_item`, `cuisine_category_North Indian`, `payment_mode_Wallet`, `distance_band_2-4 km`, `distance_band_4-6 km`, `segment_1`, `segment_2`.
+
+### Feature importance of the random forest
+
+The tuned random forest (`n_estimators=300, max_depth=6,
+min_samples_leaf=4`) has an out-of-bag accuracy of **0.9034** (the
+untuned random forest had OOB accuracy 0.9050). Impurity importance from the
+random forest and permutation importance on the test set
+(`scoring="roc_auc"`, 10 repeats, `random_state=42`) for
+the ten most important features:
+
+| Feature | Impurity importance | Permutation importance (ROC AUC loss) |
+| --- | --- | --- |
+| delay_min | 0.2343 | 0.0313 |
+| delay_ratio | 0.2145 | 0.0513 |
+| actual_delivery_min | 0.1648 | 0.0147 |
+| restaurant_rating | 0.0464 | 0.0231 |
+| delivery_distance_km | 0.0315 | -0.0009 |
+| promised_eta_min | 0.0306 | -0.0017 |
+| value_per_item | 0.0303 | 0.0013 |
+| order_hour | 0.0283 | -0.0018 |
+| order_value_inr | 0.0281 | 0.0002 |
+| avg_order_value_inr | 0.0237 | -0.0002 |
+
+Permutation importance is negative or almost zero for `delivery_distance_km`, `promised_eta_min`, `order_hour`, `order_value_inr`, `avg_order_value_inr`, so
+these features carry no real signal in this model. Impurity importance can
+rank them high because trees can split on noise; permutation importance also
+shows no value when a feature is redundant with a close copy (for example
+`delivery_distance_km` and the distance bands).
+
+The top features (delay_min, delay_ratio, actual_delivery_min) make business
+sense: refund requests follow late deliveries, and these three columns measure
+how much later than promised the order arrived. None of the top features is an
+identifier or a copy of the target.
+
+### Fairness check at RISK_THRESHOLD
+
+The champion (XGBoost (tuned)) is evaluated on the test set at
+`RISK_THRESHOLD = 0.2` for the two `city_tier` groups.
+"Share predicted risky" is the demographic parity measure; recall and
+precision are the equalized-odds measures.
+
+| city_tier group | Test sample size | Positive orders | Share predicted risky | Recall | Precision |
+| --- | --- | --- | --- | --- | --- |
+| Metro | 634 | 67 | 0.1215 | 0.4478 | 0.3896 |
+| Tier-2 | 166 | 18 | 0.1928 | 0.5556 | 0.3125 |
+
+- Demographic parity gap (share predicted risky): **0.0713**, which is borderline; I treat it as acceptable only as an indicative result because the Tier-2 group is small.
+- Recall gap: **0.1078**, which is borderline; I treat it as acceptable only as an indicative result because the Tier-2 group is small.
+- Precision gap: **0.0771**, which is borderline; I treat it as acceptable only as an indicative result because the Tier-2 group is small.
+
+Limitation: Tier-2 has only 18 positive test orders, so these
+gaps are indicative only. If a gap is not acceptable, one concrete mitigation
+is to collect more Tier-2 refund examples and give the `city_tier` group a
+higher sample weight during training, then re-measure the gaps on a larger
+test set.
+
+### Model versioning
+
+- `models/model_v1.pkl`: the best untuned baseline by cross-validated ROC AUC
+  (Logistic regression).
+- `models/model_v2.pkl`: the tuned champion (XGBoost (tuned)).
+
+Both files are saved with joblib, and `models/model_registry.md` lists file
+name, training data, model type, key hyperparameters, test ROC AUC, test F1
+and date for each version. `src/predict.py` provides `load_model(version)`,
+`predict_one(order_dict)` and `predict_batch(input_csv, output_csv)`.
