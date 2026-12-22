@@ -1285,7 +1285,7 @@ def main() -> None:
     clean = pd.read_csv("data/processed/orders_clean.csv").set_index("order_id")
     order_columns = [c for c in clean.columns if c != "refund_requested"]
     sample_ids = df.loc[test_idx[:20], "order_id"].tolist()
-    sample_orders = clean.loc[sample_ids, order_columns].reset_index(drop=True)
+    sample_orders = clean.loc[sample_ids, order_columns].reset_index()
     one_probs = np.array(
         [predict_one(row.to_dict()) for _, row in sample_orders.iterrows()],
         dtype=float,

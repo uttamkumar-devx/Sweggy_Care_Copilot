@@ -18,3 +18,9 @@ env/
 *.log
 .DS_Store
 Thumbs.db
+
+# Brief inputs and personal learning guide (not part of the graded text-only repo)
+Curriculum Detail.pdf
+problem_statement.pdf
+explained_ppt.pdf
+tools/
