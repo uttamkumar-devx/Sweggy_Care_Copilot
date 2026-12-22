@@ -6,7 +6,7 @@ Part D split:
         plain-file section store, and retrieve(query, k=3, store=...).
     Step 2 (this file): retrieval evaluation (12 labelled questions, hit@1
         and hit@3 for both chunkers and a keyword baseline).
-    Step 3 (later): build_prompt, prompts/system_prompt.md, mock_llm,
+    Step 3 (src/llm.py): build_prompt, prompts/system_prompt.md, mock_llm,
         answer(query), hallucination check, RAG versus fine-tuning.
 
 Run from the repository root:
@@ -857,9 +857,10 @@ keyword baseline has the lowest hit@1 ({keyword_h1}/12) because exact word
 matching misses synonyms and different word forms ('coupons' vs 'promo code',
 'debited' vs 'deducted', 'raita' vs 'missing item').
 
-Step 3 will add `build_prompt`, `prompts/system_prompt.md`, `mock_llm`,
-`answer(query)` with `MIN_SCORE`, the hallucination check and the RAG versus
-fine-tuning section.
+Step 3 is in `src/llm.py`: `build_prompt`, `prompts/system_prompt.md`,
+`mock_llm`, `answer(query)` with `MIN_SCORE`, the hallucination check and the
+RAG versus fine-tuning section. Run `python -m src.llm` after `python -m src.rag`
+to keep Steps 1-2 and append Step 3.
 """
     write_step2_report(step2_md)
 

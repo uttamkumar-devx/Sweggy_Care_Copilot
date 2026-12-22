@@ -55,7 +55,8 @@ python -m src.features             # data/processed/orders_features.csv
 python -m src.segments             # data/processed/customer_segments.csv, orders_model.csv, models/segmenter.pkl
 python -m src.train                # models/model_v1.pkl, models/model_v2.pkl, docs/modelling_report.md
 python -m src.text                 # models/ticket_tfidf_v1.pkl, models/ticket_mlp_v1.pt, docs/text_report.md
-python -m src.rag                  # retrieval indexes, docs/rag_report.md
+python -m src.rag                  # policy chunk store, docs/rag_report.md (Steps 1-2)
+python -m src.llm                  # grounded prompt checks, docs/rag_report.md (Step 3)
 python -m src.agent                # docs/agent_report.md
 uvicorn app:app --host 127.0.0.1 --port 8000   # local API (docs at /docs)
 ```

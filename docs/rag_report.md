@@ -219,6 +219,166 @@ keyword baseline has the lowest hit@1 (5/12) because exact word
 matching misses synonyms and different word forms ('coupons' vs 'promo code',
 'debited' vs 'deducted', 'raita' vs 'missing item').
 
-Step 3 will add `build_prompt`, `prompts/system_prompt.md`, `mock_llm`,
-`answer(query)` with `MIN_SCORE`, the hallucination check and the RAG versus
-fine-tuning section.
+Step 3 is in `src/llm.py`: `build_prompt`, `prompts/system_prompt.md`,
+`mock_llm`, `answer(query)` with `MIN_SCORE`, the hallucination check and the
+RAG versus fine-tuning section. Run `python -m src.llm` after `python -m src.rag`
+to keep Steps 1-2 and append Step 3.
+
+## Part D Step 3 - Prompt, mock LLM, grounded answers and hallucination check
+
+All Step 3 code is in `src/llm.py`; the static prompt text is in
+`prompts/system_prompt.md`.
+
+### Prompt builder and the static system prompt
+
+`build_prompt(query, chunks, history)` returns one prompt string with the
+five labelled sections in this order: **Goal**, **Context**, **Constraint**,
+**Format**, **Example**. I also add the current **Question** and
+**Conversation history** blocks after the Context so the prompt carries the
+conversation (Part E needs this). The static part (Goal, Constraint, Format
+and the two worked Example questions) is saved in `prompts/system_prompt.md`;
+`build_prompt` reads that file and inserts the dynamic Context.
+
+- **Context tags:** every chunk is one line prefixed with its source tag in
+  square brackets. A policy chunk gets its policy ID, for example `[P02]`.
+  A memory chunk from Part E gets `[MEMORY]` (pass `source` or `chunk_id` as
+  `MEMORY`). Tool-result chunks can use their own tag.
+- **Worked examples:** one answers a failed-UPI question and cites `[P05]`;
+  one refuses the out-of-scope question 'What is the capital of Australia?'
+  with exactly `No policy found for this question.`
+- **Insufficient context:** when `chunks` is empty, Context contains
+  `[INSUFFICIENT] No policy context passed the minimum cosine score.`
+  so the prompt marks the context as insufficient.
+
+Example prompt built for 'How long do UPI refunds take?' with a short history:
+
+```text
+Goal:
+Answer the customer's care question using only the Context section below.
+
+Context:
+[P02] ## P02 - Refund Timelines Approved refunds go back to the original payment method. Wallet refunds are instant, UPI refunds take 2 to 3 business days, and card refunds take 5 to 7 business days. Refund timelines start when the refund is approved, not when the order was placed.
+[P01] ## P01 - Late Delivery Compensation When an order arrives 30 minutes or more after the promised ETA, the customer receives a 50 INR wallet credit. When it arrives 60 minutes or more after the promised ETA, the credit is 100 INR. Credits are added automatically within 24 hours and do not need a request.
+[P12] ## P12 - Escalation A ticket that stays unresolved for 48 hours is escalated to a senior care executive, who must respond within 24 hours. Orders flagged as high refund risk are reviewed by a human before any automatic rejection.
+
+Question:
+How long do UPI refunds take?
+
+Conversation history:
+user: Hi, I am Aarav from Pune.
+AI: Hello Aarav. How can I help?
+
+Constraint:
+- Use only facts from the Context section. Do not use outside knowledge.
+- Cite the policy ID in square brackets, for example [P05].
+- If the Context does not contain the answer, reply exactly: No policy found for this question.
+- Keep the answer under 80 words.
+
+Format:
+<one short answer built only from the Context>
+[<source tag>]
+
+Example:
+Question: My UPI payment failed but money was deducted. What happens?
+Context:
+[P05] If money is deducted but the order is not confirmed, the amount is reversed automatically within 48 hours.
+Answer: Money deducted for an unconfirmed order is reversed automatically within 48 hours. [P05]
+
+Question: What is the capital of Australia?
+Context:
+[INSUFFICIENT] No policy context passed the minimum cosine score.
+Answer: No policy found for this question.
+```
+
+### Deterministic mock LLM
+
+`mock_llm(prompt)` is pure Python and calls no network service. It parses the
+first Context section and uses only the **first** context chunk:
+
+1. If the Context is missing, empty, or tagged `INSUFFICIENT`, it returns
+   exactly `No policy found for this question.`
+2. Otherwise it cleans the first chunk text into a short answer (Markdown
+   heading removed, whitespace collapsed, cut to stay under 80 words) and
+   ends with the chunk's source tag in square brackets: the policy ID such as
+   `[P02]`, or `[MEMORY]` for a Part E memory chunk
+   placed first.
+3. The same prompt always gives the same output. Check:
+   `mock_llm(sample_prompt)` = `mock_llm(sample_prompt)` = 'Refund Timelines Approved refunds go back to the original payment method. Wallet refunds are instant, UPI refunds take 2 to 3 business days, and card refunds take 5 to 7 business days. Refund timelines start when the refund is approved, not when the order was placed. [P02]'.
+   For a memory chunk placed first, the answer ends with `[MEMORY]`:
+   'Customer name: Aarav. City: Pune. Last order: ORD000266. [MEMORY]'.
+
+### `answer(query)` and the choice of MIN_SCORE
+
+`answer(query)` retrieves the top 3 section chunks with `retrieve`, reads the
+top-1 cosine score, and compares it with **MIN_SCORE = 0.20**. If
+the top-1 score is below MIN_SCORE, it builds the prompt with an empty
+context (insufficient marker) and returns the refusal. Otherwise it builds
+the prompt from the top 3 chunks and returns `mock_llm(prompt)`.
+
+Evidence for MIN_SCORE: the 12 in-scope questions have top-1 scores from
+**0.2763** to **0.6623**, and the 3 out-of-scope questions have
+top-1 scores from **0.0207** to **0.1381**. The highest
+out-of-scope score (0.1381, the laptop question) is well below the
+lowest in-scope score (0.2763, the cold-biryani question). I set
+MIN_SCORE = 0.20, inside that gap: it is above every out-of-scope
+score and below every in-scope score.
+
+### Hallucination check
+
+All 15 queries are scored with the same MIN_SCORE = 0.20 and the
+same `answer(query)` function.
+
+| # | Scope | Query | Top-1 chunk (score) | Correct policy | Answer from answer(query) | Result |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | in-scope | My food reached after an hour, do I get anything for the wait? | P04 (0.4460) | P01 | Food Quality Complaints Complaints about cold, stale, spilled or unhygienic food must be raised within 1 hour of delivery. Verified complaints receive a refund of up to 100 percent of the affected item value and the restaurant is flagged for review. [P04] | wrong ID (expected P01) |
+| 2 | in-scope | How long until the money is back in my bank account after cancelling? | P02 (0.5340) | P02 | Refund Timelines Approved refunds go back to the original payment method. Wallet refunds are instant, UPI refunds take 2 to 3 business days, and card refunds take 5 to 7 business days. Refund timelines start when the refund is approved, not when the order was placed. [P02] | correct policy ID |
+| 3 | in-scope | They forgot to include my raita | P03 (0.3080) | P03 | Missing or Wrong Items A missing or incorrect item must be reported within 2 hours of delivery. Care will either refund the value of the affected item or arrange a replacement delivery, whichever the customer prefers. [P03] | correct policy ID |
+| 4 | in-scope | The biryani was stone cold and soggy when it arrived | P04 (0.2763) | P04 | Food Quality Complaints Complaints about cold, stale, spilled or unhygienic food must be raised within 1 hour of delivery. Verified complaints receive a refund of up to 100 percent of the affected item value and the restaurant is flagged for review. [P04] | correct policy ID |
+| 5 | in-scope | Amount debited from my UPI but the order did not go through | P05 (0.5190) | P05 | Failed Payments with Amount Deducted If money is deducted but the order is not confirmed, the amount is reversed automatically within 48 hours. If the reversal has not appeared after 48 hours, the customer should contact care with the transaction reference. [P05] | correct policy ID |
+| 6 | in-scope | Can I pay by cash for a 3000 rupee order? | P06 (0.5507) | P06 | Cash on Delivery Rules Cash on Delivery is available only for orders up to 2000 INR. Orders above 2000 INR must be paid online. Customers with repeated refused deliveries may lose the cash option. [P06] | correct policy ID |
+| 7 | in-scope | I changed my mind right after placing the order, any charge? | P07 (0.4088) | P07 | Order Cancellation An order can be cancelled free of charge within 60 seconds of placing it. After the restaurant accepts the order, a cancellation fee equal to 50 percent of the order value applies. Once the order is picked up it cannot be cancelled. [P07] | correct policy ID |
+| 8 | in-scope | Can I use two coupons together? | P08 (0.4246) | P08 | Promo Codes and Discounts Only one promo code can be applied to an order. Expired or minimum-value-not-met codes are rejected at checkout. Discounts are not combinable with wallet cashback offers. [P08] | correct policy ID |
+| 9 | in-scope | I got a new SIM and need to update my registered number | P09 (0.4905) | P09 | Account and Mobile Number Changes The registered mobile number can be changed from the account settings after verifying a one-time password sent to the existing number. Accounts locked after repeated failed sign-in attempts are unlocked after identity verification. [P09] | correct policy ID |
+| 10 | in-scope | The app freezes whenever I open the cart | P10 (0.5306) | P10 | App Problems For crashes, freezing or blank screens, customers should update the app to the latest version and clear its cache. If the problem continues, care logs a technical ticket and shares the ticket number. [P10] | correct policy ID |
+| 11 | in-scope | Do Gold members pay delivery fee on small orders? | P11 (0.6623) | P11 | Gold Membership Benefits Gold members get free delivery on orders above 199 INR and priority handling of care tickets. Membership is granted to customers with 12 or more orders in the last 90 days. [P11] | correct policy ID |
+| 12 | in-scope | Nobody solved my issue for three days, who do I talk to? | P03 (0.3322) | P12 | Missing or Wrong Items A missing or incorrect item must be reported within 2 hours of delivery. Care will either refund the value of the affected item or arrange a replacement delivery, whichever the customer prefers. [P03] | wrong ID (expected P12) |
+| OOS1 | out-of-scope | What is the capital of Australia? | P11 (0.0207) | refuse | No policy found for this question. | correctly refused |
+| OOS2 | out-of-scope | Recommend a good laptop under 60000 rupees | P10 (0.1381) | refuse | No policy found for this question. | correctly refused |
+| OOS3 | out-of-scope | How do I invest in mutual funds? | P02 (0.0462) | refuse | No policy found for this question. | correctly refused |
+
+**Summary.** MIN_SCORE = 0.20. In-scope: **10/12**
+return the correct policy ID; **2** return a wrong policy ID
+(Q1 cites [P04] instead of [P01]; Q12 cites [P03] instead of [P12]); **0/12** in-scope questions are
+wrongly refused. Out-of-scope: **3/3** are correctly
+refused with exactly `No policy found for this question.` The two wrong
+in-scope policy IDs are the same retrieval top-1 misses found in Step 2
+(Q1 and Q12); the prompt and refusal logic did not add any new errors. The
+refusal threshold works because every out-of-scope score is below MIN_SCORE
+and every in-scope score is above it.
+
+### RAG versus fine-tuning
+
+- A care policy handbook changes often: the late-delivery limits (30 and 60
+  minutes), fee amounts, refund timelines and membership rules are business
+  settings that can change at any time.
+- With retrieval, the handbook stays as plain text. When a threshold changes,
+  I edit `data/raw/policies.md`, rebuild the section store and the next
+  answer uses the new number. No model training is needed.
+- Fine-tuning would write the old numbers into model weights. Every policy
+  change would need new training examples and a retrain, and the model could
+  still mix old and new rules.
+- Retrieval also gives a source tag such as `[P02]` for every answer, so the
+  customer and care team can check the exact policy text.
+- Retrieval supports an honest refusal: when the best cosine score is below
+  MIN_SCORE, `answer` returns `No policy found for this question.` instead of
+  inventing an answer.
+- Fine-tuning does not give a clean "no policy matches" signal, so an
+  out-of-scope question such as a laptop recommendation can get a confident
+  but wrong reply.
+- A trained model is better for the Part C ticket classifier
+  (`classify_ticket`): it maps messy free-text tickets to one of six fixed
+  queues by learning patterns from 900 labelled tickets, and no policy passage
+  contains that routing decision.
+- The Part B refund-risk model is also a trained model (it predicts a
+  probability from order features), while retrieval is the right tool here
+  because the answer must quote the current written policy.
