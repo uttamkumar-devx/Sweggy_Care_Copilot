@@ -79,3 +79,123 @@ The segment with the highest order-level refund rate is **Premium Diners** at 12
 - `data/processed/customer_segments.csv`: 1,048 rows with columns `customer_id`, `segment`.
 - `data/processed/orders_model.csv`: the Part A feature table with a `segment` column added by joining on `customer_id` (4,000 orders).
 - `models/segmenter.pkl`: one joblib file holding the fitted `StandardScaler`, the fitted `KMeans` model, the feature order and the segment names. No target is used at this step.
+
+## Part B Step 2 - Refund-risk models
+
+### Train/test split and features
+
+`data/processed/orders_model.csv` has 4,000 orders with 427 refunds (10.675%).
+We split it with `train_test_split(..., test_size=0.2, random_state=42,
+stratify=y)` on `refund_requested`, so both parts keep the same refund rate.
+The `segment` column is one-hot encoded for modelling into `segment_0`,
+`segment_1` and `segment_2`. The model matrix has **43 columns**:
+numeric features (including the Part A engineered features and
+`membership_level_code`), the Part A one-hot columns for `city_tier`,
+`cuisine_category`, `payment_mode` and `weather`, one-hot `distance_band`
+columns, and the three segment columns. Identifiers, the raw `order_date` text
+and the target are not in the matrix.
+
+| Part | Orders | No refund (0) | Refund (1) | Refund rate |
+| --- | --- | --- | --- | --- |
+| Train | 3200 | 2858 | 342 | 10.688% |
+| Test | 800 | 715 | 85 | 10.625% |
+
+The training part has 3,200 orders and the test part has 800 orders. The
+refund rate is preserved in both parts, which is what `stratify` guarantees.
+
+### Always-no-refund baseline and why accuracy is weak
+
+A model that always predicts "no refund" gets accuracy **0.8938
+(89.38%)** on the test set. Accuracy is a poor measure
+here because only 85 of the 800 test
+orders are refunds: a model that never predicts a refund is right on every
+negative order and still catches zero refunds. Precision, recall, F1 and ROC
+AUC show how well a model finds the rare refund class.
+
+### Logistic regression with standardised features
+
+Logistic regression uses a `Pipeline` with `StandardScaler` fitted on the
+training rows only and then applied to the test rows. Inside cross-validation
+the scaler is refitted inside each fold, so no test row ever affects scaling.
+At the default 0.50 threshold, the test confusion matrix is:
+
+| Actual \ Predicted | Predicted no refund (0) | Predicted refund (1) |
+| --- | --- | --- |
+| No refund (0) | 713 | 2 |
+| Refund (1) | 67 | 18 |
+
+Precision = **0.9000**, recall = **0.2118**,
+F1 = **0.3429**, and ROC AUC = **0.7840**.
+
+### Three models, test metrics and 5-fold cross-validation
+
+The random forest uses `oob_score=True`, `random_state=42` and `n_jobs=1`. The
+XGBoost classifier uses `random_state=42`, `n_jobs=1`, `eval_metric="logloss"`
+and `tree_method="hist"`. Precision, recall and F1 use the default 0.50
+threshold; ROC AUC uses the predicted probabilities. Cross-validation is
+5-fold `StratifiedKFold` on the 80% training part (`shuffle=True`,
+`random_state=42`) with `scoring="roc_auc"`. The training ROC AUC is measured on
+the full training part with the fitted model. The gap is training ROC AUC minus
+mean CV ROC AUC.
+
+| Model | Test precision | Test recall | Test F1 | Test ROC AUC | CV ROC AUC mean | CV ROC AUC std | Training ROC AUC | Training - CV gap |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Logistic regression | 0.9000 | 0.2118 | 0.3429 | 0.7840 | 0.7641 | 0.0254 | 0.7911 | 0.0270 |
+| Random forest | 0.9444 | 0.2000 | 0.3301 | 0.7398 | 0.7370 | 0.0252 | 1.0000 | 0.2630 |
+| XGBoost | 0.6923 | 0.2118 | 0.3243 | 0.7159 | 0.7156 | 0.0215 | 1.0000 | 0.2844 |
+
+- **Logistic regression:** training ROC AUC 0.7911 minus mean CV ROC AUC 0.7641 = gap **0.0270**. The gap is small (0.05 or less), so this model does not show a meaningful overfitting gap.
+- **Random forest:** training ROC AUC 1.0000 minus mean CV ROC AUC 0.7370 = gap **0.2630**. The gap is large (more than 0.05), so this model shows signs of overfitting: it fits the training rows much better than unseen folds.
+- **XGBoost:** training ROC AUC 1.0000 minus mean CV ROC AUC 0.7156 = gap **0.2844**. The gap is large (more than 0.05), so this model shows signs of overfitting: it fits the training rows much better than unseen folds.
+
+### Tuning with GridSearchCV and RandomizedSearchCV
+
+Both searches use 5-fold stratified cross-validation on the training part and
+`scoring="roc_auc"`. ROC AUC is the chosen metric because refunds are the
+minority class (10.675%): accuracy is dominated by the no-refund class and
+would reward a model that ignores refunds, while ROC AUC measures ranking
+quality across all thresholds and is not inflated by the class balance. The
+random forest search is exhaustive over
+`n_estimators` [150, 300], `max_depth` [6, 10, 14] and
+`min_samples_leaf` [1, 2, 4]. The XGBoost search draws a fixed
+`n_iter=15` parameter combinations with `random_state=42`.
+Each search refits its `best_estimator_` on the full training part; the test
+metrics below come from that fitted `best_estimator_`.
+
+| Search | Model | Combinations evaluated | Best params | CV ROC AUC |
+| --- | --- | --- | --- | --- |
+| GridSearchCV | Random forest | 18 | max_depth=6, min_samples_leaf=4, n_estimators=300 | 0.7609 |
+| RandomizedSearchCV | XGBoost | 15 | colsample_bytree=0.8, learning_rate=0.01, max_depth=3, min_child_weight=5, n_estimators=400, subsample=0.9 | 0.7713 |
+
+| Model | Test precision | Test recall | Test F1 | Test ROC AUC |
+| --- | --- | --- | --- | --- |
+| Random forest (tuned) | 0.9375 | 0.1765 | 0.2970 | 0.7833 |
+| XGBoost (tuned) | 1.0000 | 0.2118 | 0.3495 | 0.7862 |
+
+**Champion: XGBoost (tuned)** (CV ROC AUC 0.7713). The
+champion is chosen by cross-validated score, not by test score. Test metrics
+are reported after that choice and are not used to select the model.
+
+### Decision threshold with a cost
+
+For the champion, predicted probabilities on the test set give this table.
+A false positive costs **INR 15** (a proactive check on an order that
+would not have been refunded) and a false negative costs **INR 120**
+(a refund that was not prevented). Total cost = FP x 15 + FN x
+120.
+
+| Threshold | TN | FP | FN | TP | Precision | Recall | F1 | FP cost (INR) | FN cost (INR) | Total cost (INR) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.2 | 646 | 69 | 45 | 40 | 0.3670 | 0.4706 | 0.4124 | 1,035 | 5,400 | 6,435 |
+| 0.3 | 694 | 21 | 58 | 27 | 0.5625 | 0.3176 | 0.4060 | 315 | 6,960 | 7,275 |
+| 0.4 | 709 | 6 | 63 | 22 | 0.7857 | 0.2588 | 0.3894 | 90 | 7,560 | 7,650 |
+| 0.5 | 715 | 0 | 67 | 18 | 1.0000 | 0.2118 | 0.3495 | 0 | 8,040 | 8,040 |
+
+The cheapest threshold is **0.2** with a total test-set cost of
+**INR 6,435**. This value is recorded as
+`RISK_THRESHOLD = 0.2` in `src/predict.py`.
+
+Limitation: choosing this threshold uses test-set labels and costs, which is
+the one test-set exception allowed for Part B in the brief; all model,
+hyperparameter and champion choices above used training data and
+cross-validation only.
